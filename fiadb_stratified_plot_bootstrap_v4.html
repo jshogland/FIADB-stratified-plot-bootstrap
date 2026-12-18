@@ -1,0 +1,1255 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>FIADB stratified plot bootstrap — clean version</title>
+<style>
+body {
+  font-family: system-ui, sans-serif;
+  max-width: 1180px;
+  margin: auto;
+  padding: 24px;
+  background: #f4f7f4;
+  color: #17231b;
+}
+.card {
+  background: white;
+  border: 1px solid #d9e2da;
+  border-radius: 10px;
+  padding: 18px;
+  margin: 14px 0;
+}
+label { display: block; font-weight: 600; margin-top: 10px; }
+input, button { font: inherit; }
+input[type=text], input[type=number] {
+  width: 100%;
+  box-sizing: border-box;
+  padding: 8px;
+  margin: 5px 0;
+}
+button {
+  padding: 10px 14px;
+  background: #246b3f;
+  color: white;
+  border: 0;
+  border-radius: 6px;
+  margin: 8px 5px 0 0;
+  cursor: pointer;
+}
+button:disabled { opacity: .5; cursor: default; }
+.grid {
+  display: grid;
+  grid-template-columns: repeat(4, 1fr);
+  gap: 12px;
+}
+.status, pre {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  background: #edf3ee;
+  padding: 12px;
+  border-radius: 6px;
+}
+pre { max-height: 300px; overflow: auto; font-size: .85rem; }
+table { border-collapse: collapse; width: 100%; font-size: .88rem; }
+th, td { border: 1px solid #d9e2da; padding: 7px; text-align: right; }
+th { background: #edf3ee; }
+th:first-child, td:first-child,
+th:nth-child(2), td:nth-child(2) { text-align: left; }
+.wrap { overflow: auto; }
+.note { font-size: .92rem; color: #34483a; }
+.diagnostic { border-top: 1px solid #d9e2da; padding-top: 12px; }
+a { overflow-wrap: anywhere; }
+@media(max-width:700px) {
+  .grid { grid-template-columns: 1fr 1fr; }
+}
+</style>
+</head>
+<body>
+<h1>FIADB stratified plot bootstrap</h1>
+
+<p>
+  Samples assigned plots with replacement within strata.
+  Every selected plot carries all its original condition-row and group
+  contributions together. Missing group contributions are implicitly zero.
+</p>
+
+<p class="note">
+  Only plots entirely absent from the initial report receive a placeholder
+  row. No plot × group Cartesian expansion is performed.
+  An absent report plot is assumed to contribute zero; confirm that this
+  represents a true zero rather than missing or excluded data.
+</p>
+
+<div class="card">
+  <label for="url">1. Initial report API URL</label>
+  <input id="url" type="text"
+    value="https://apps.fs.usda.gov/fiadb-api/fullreport?rselected=Ecoregion%20section&amp;cselected=Congressional%20District&amp;snum=2&amp;wc=042023">
+
+  <label for="initialFile">Optional initial response file</label>
+  <input id="initialFile" type="file" accept=".csv,.json,.txt">
+
+  <label for="refBase">Reference-table endpoint</label>
+  <input id="refBase" type="text"
+    value="https://apps.fs.usda.gov/fiadb-api/refTable">
+
+  <label for="evalidFile">2. Optional POP_STRATUM response file</label>
+  <input id="evalidFile" type="file" accept=".csv,.json,.txt">
+  <p class="note">
+    Must contain EVALID, and preferably CN. Uploading a file replaces
+    that network request.
+  </p>
+
+  <label for="assignmentFile">
+    3. Optional POP_PLOT_STRATUM_ASSGN response file
+  </label>
+  <input id="assignmentFile" type="file" accept=".csv,.json,.txt">
+  <p class="note">
+    Must contain PLT_CN (or PLOT_CN) and STRATUM_CN.
+    Supply all assignments for the evaluation, not a partial page.
+  </p>
+
+  <div class="grid">
+    <div>
+      <label for="reps">Iterations</label>
+      <input id="reps" type="number" value="1000" min="2" max="100000">
+    </div>
+    <div>
+      <label for="level">Confidence level (%)</label>
+      <input id="level" type="number"
+        value="68" min="1" max="99.9" step=".1">
+    </div>
+    <div>
+      <label for="seed">Random seed</label>
+      <input id="seed" type="number" value="574173" step="1">
+    </div>
+    <div>
+      <label for="digits">Display decimals</label>
+      <input id="digits" type="number" value="2" min="0" max="8">
+    </div>
+  </div>
+
+  <button id="run">Load and run bootstrap</button>
+  <button id="resultsDownload" disabled>Download results CSV</button>
+  <button id="countsDownload" disabled>Download stratum counts CSV</button>
+  <button id="joinedDownload" disabled>Download joined rows CSV</button>
+  <button id="auditDownload" disabled>Download first 2 iterations CSV</button>
+
+  <p class="note">
+    The first-two-iterations file contains one row per draw, including
+    repeated selections. Its contribution column sums PLOT_VALUE × EXPNS
+    across all original rows and groups for the selected plot.
+    Downloaded numeric values are not rounded to the display decimals.
+  </p>
+
+  <div id="status" class="status">Ready.</div>
+</div>
+
+<div class="card">
+  <h2>Query diagnostics</h2>
+  <p class="note">
+    The initial report URL automatically receives outputFormat=csv and plotData=T;
+    reference-table requests receive outputFormat=csv.
+    If a request fails, inspect its URL and raw response below.
+    You can download the response separately and upload it above.
+    This page cannot bypass browser CORS restrictions.
+  </p>
+  <div id="diagnostics"></div>
+</div>
+
+<div class="card">
+  <h2>Results</h2>
+  <div id="summary"></div>
+  <div id="table" class="wrap"></div>
+</div>
+
+<script>
+'use strict';
+
+const $ = id => document.getElementById(id);
+
+const DOWNLOAD_BUTTONS = [
+  'resultsDownload', 'countsDownload',
+  'joinedDownload', 'auditDownload'
+];
+
+const AUDIT_COLUMNS = [
+  'iteration_id', 'plot_cn', 'plot_value*expns', 'stratum_cn'
+];
+
+let resultRows = [];
+let countRows = [];
+let joinedRows = [];
+let auditRows = [];
+
+function setStatus(message) {
+  $('status').textContent = message;
+}
+
+function normalizeKey(key) {
+  const normalized = String(key)
+    .replace(/^\uFEFF/, '')
+    .trim()
+    .toUpperCase()
+    .replace(/[^A-Z0-9]/g, '');
+
+  // FIADB names the two grouping columns from rselected and cselected
+  // (for example, ECOREGION_SECTION and CONGRESSIONAL_DISTRICT) rather
+  // than consistently returning GRP1 and GRP2.  Canonicalize those
+  // query-selected headings so the rest of the bootstrap code works
+  // for any report grouping.
+  const aliases = {
+    OWNERSHIPGROUP: 'GRP1',
+    ALLLIVESTOCKING: 'GRP2'
+  };
+
+  try {
+    const reportUrl = new URL($('url').value.trim());
+    const group1 = String(reportUrl.searchParams.get('rselected') || '')
+      .trim().toUpperCase().replace(/[^A-Z0-9]/g, '');
+    const group2 = String(reportUrl.searchParams.get('cselected') || '')
+      .trim().toUpperCase().replace(/[^A-Z0-9]/g, '');
+    if (group1) aliases[group1] = 'GRP1';
+    if (group2) aliases[group2] = 'GRP2';
+  } catch (_) {
+    // URL validation is handled when the query is run.
+  }
+
+  return aliases[normalized] ?? normalized;
+}
+
+function normalizeRows(rows) {
+  return rows.map(row => {
+    const out = {};
+    for (const [key, value] of Object.entries(row)) {
+      out[normalizeKey(key)] = value;
+    }
+    return out;
+  });
+}
+
+function firstNonblank(...values) {
+  return values.find(value =>
+    value !== null &&
+    value !== undefined &&
+    String(value).trim() !== ''
+  );
+}
+
+function cleanId(value) {
+  if (value === null || value === undefined) return '';
+
+  if (typeof value === 'number' && !Number.isSafeInteger(value)) {
+    throw Error(
+      'An identifier arrived as an unsafe number. Use CSV or JSON ' +
+      'with identifiers encoded as strings.'
+    );
+  }
+
+  let text = String(value).trim();
+  if (/^\d+\.0+$/.test(text)) text = text.replace(/\.0+$/, '');
+
+  if (text && !/^\d+$/.test(text)) {
+    throw Error(
+      'Invalid identifier "' + text +
+      '". Use plain integer strings, not scientific notation.'
+    );
+  }
+  return text;
+}
+
+function stratumId(row) {
+  return cleanId(firstNonblank(row.STRATACN, row.STRATUMCN));
+}
+
+function plotId(row) {
+  return cleanId(firstNonblank(row.PLOTCN, row.PLTCN));
+}
+
+function unique(values) {
+  return [...new Set(values)];
+}
+
+function numeric(value, field, rowNumber) {
+  if (value === null || value === undefined ||
+      String(value).trim() === '') {
+    throw Error('Blank ' + field + ' in report row ' + rowNumber + '.');
+  }
+  const number = Number(value);
+  if (!Number.isFinite(number)) {
+    throw Error(
+      'Invalid ' + field + ' in report row ' + rowNumber +
+      ': ' + String(value)
+    );
+  }
+  return number;
+}
+
+/*
+  Keep large integer JSON tokens as strings before JSON.parse.
+  Existing quoted strings are left unchanged.
+*/
+function preserveLargeJsonIntegers(text) {
+  let output = '';
+  let i = 0;
+
+  while (i < text.length) {
+    const c = text[i];
+
+    if (c === '"') {
+      const start = i++;
+      let closed = false;
+
+      while (i < text.length) {
+        if (text[i] === '\\') {
+          i += 2;
+        } else if (text[i++] === '"') {
+          closed = true;
+          break;
+        }
+      }
+      if (!closed) throw Error('Unterminated JSON string.');
+      output += text.slice(start, i);
+      continue;
+    }
+
+    if (c === '-' || /\d/.test(c)) {
+      const match = text.slice(i).match(
+        /^-?(?:0|[1-9]\d*)(?:\.\d+)?(?:[eE][+-]?\d+)?/
+      );
+      if (match) {
+        const token = match[0];
+        output += /^-?\d{16,}$/.test(token)
+          ? JSON.stringify(token)
+          : token;
+        i += token.length;
+        continue;
+      }
+    }
+
+    output += c;
+    i++;
+  }
+
+  return output;
+}
+
+function csvMatrix(text) {
+  const matrix = [];
+  let row = [];
+  let field = '';
+  let quoted = false;
+
+  for (let i = 0; i < text.length; i++) {
+    const c = text[i];
+
+    if (quoted) {
+      if (c === '"' && text[i + 1] === '"') {
+        field += '"';
+        i++;
+      } else if (c === '"') {
+        quoted = false;
+      } else {
+        field += c;
+      }
+    } else if (c === '"') {
+      quoted = true;
+    } else if (c === ',') {
+      row.push(field);
+      field = '';
+    } else if (c === '\r' || c === '\n') {
+      if (c === '\r' && text[i + 1] === '\n') i++;
+      row.push(field);
+      matrix.push(row);
+      row = [];
+      field = '';
+    } else {
+      field += c;
+    }
+  }
+
+  if (quoted) throw Error('Unterminated quoted CSV field.');
+
+  if (field.length || row.length) {
+    row.push(field);
+    matrix.push(row);
+  }
+
+  return matrix.filter(row =>
+    row.some(value => String(value).trim() !== '')
+  );
+}
+
+function parseCsv(text, requiredColumns) {
+  const matrix = csvMatrix(text);
+  if (!matrix.length) return [];
+
+  const headerIndex = matrix.findIndex(row => {
+    const keys = row.map(normalizeKey);
+    return requiredColumns.every(key => keys.includes(key));
+  });
+
+  if (headerIndex < 0) {
+    throw Error(
+      'CSV header not found. Expected: ' +
+      requiredColumns.join(', ') +
+      '. First line: ' + matrix[0].join(' | ').slice(0, 400)
+    );
+  }
+
+  const header = matrix[headerIndex].map(normalizeKey);
+  const rows = [];
+
+  for (const values of matrix.slice(headerIndex + 1)) {
+    const keys = values.map(normalizeKey);
+
+    if (keys.length === header.length &&
+        keys.every((value, i) => value === header[i])) {
+      continue;
+    }
+
+    if (values.length !== header.length) {
+      throw Error(
+        'CSV row has ' + values.length +
+        ' fields; expected ' + header.length +
+        '. The response may contain another section or an error.'
+      );
+    }
+
+    rows.push(Object.fromEntries(
+      header.map((key, i) => [key, values[i]])
+    ));
+  }
+
+  return rows;
+}
+
+function jsonCandidates(node, candidates = [], depth = 0) {
+  if (depth > 12 || node === null || typeof node !== 'object') {
+    return candidates;
+  }
+
+  if (Array.isArray(node)) {
+    if (node.length && node.every(value =>
+      value !== null &&
+      typeof value === 'object' &&
+      !Array.isArray(value)
+    )) {
+      candidates.push(node);
+    }
+
+    for (const value of node) {
+      jsonCandidates(value, candidates, depth + 1);
+    }
+    return candidates;
+  }
+
+  const entries = Object.entries(node);
+  const columnsEntry = entries.find(([key, value]) =>
+    ['COLUMNS', 'FIELDS', 'HEADERS'].includes(normalizeKey(key)) &&
+    Array.isArray(value)
+  );
+
+  if (columnsEntry) {
+    const columns = columnsEntry[1].map(column => {
+      if (typeof column === 'string') return column;
+
+      if (column && typeof column === 'object') {
+        const item = normalizeRows([column])[0];
+        return item.NAME ?? item.FIELD ?? item.COLUMNNAME;
+      }
+      return undefined;
+    });
+
+    if (columns.every(value => value !== undefined)) {
+      for (const [, value] of entries) {
+        if (Array.isArray(value) && value.length &&
+            value.every(row =>
+              Array.isArray(row) && row.length === columns.length
+            )) {
+          candidates.push(value.map(row => Object.fromEntries(
+            columns.map((column, i) => [column, row[i]])
+          )));
+        }
+      }
+    }
+  }
+
+  candidates.push([node]);
+
+  for (const value of Object.values(node)) {
+    jsonCandidates(value, candidates, depth + 1);
+  }
+  return candidates;
+}
+
+function checkPagination(node, depth = 0) {
+  if (depth > 12 || node === null || typeof node !== 'object') return;
+
+  if (!Array.isArray(node)) {
+    const row = normalizeRows([node])[0];
+
+    if (Number(row.TOTALPAGES) > 1 ||
+        row.HASMORE === true ||
+        row.HASMORE === 1 ||
+        row.HASMORE === 'true' ||
+        row.NEXT || row.NEXTPAGE ||
+        row.NEXTLINK || row.NEXTTOKEN) {
+      throw Error(
+        'Response declares additional pages or records. ' +
+        'Supply a complete combined response.'
+      );
+    }
+  }
+
+  for (const value of Object.values(node)) {
+    checkPagination(value, depth + 1);
+  }
+}
+
+function parseRows(text, alternatives) {
+  text = text.replace(/^\uFEFF/, '').trim();
+
+  if (!text) throw Error('Empty response.');
+  if (text.startsWith('<')) {
+    throw Error('Received HTML rather than CSV or JSON.');
+  }
+
+  if (text.startsWith('{') || text.startsWith('[')) {
+    const json = JSON.parse(preserveLargeJsonIntegers(text));
+    checkPagination(json);
+
+    const candidates = jsonCandidates(json).map(normalizeRows);
+
+    for (const required of alternatives) {
+      const matches = candidates.filter(rows =>
+        rows.length &&
+        rows.every(row =>
+          required.every(key => Object.hasOwn(row, key))
+        )
+      );
+
+      if (matches.length) {
+        return matches.sort((a, b) => b.length - a.length)[0];
+      }
+    }
+
+    const sample = candidates.find(rows => rows.length)?.[0];
+    throw Error(
+      'No JSON row array with required columns found. Example keys: ' +
+      (sample ? Object.keys(sample).join(', ') : '(none)')
+    );
+  }
+
+  let lastError;
+  for (const required of alternatives) {
+    try {
+      return parseCsv(text, required);
+    } catch (error) {
+      lastError = error;
+    }
+  }
+  throw lastError;
+}
+
+function makeDiagnostic(title, url, uploaded) {
+  const box = document.createElement('div');
+  box.className = 'diagnostic';
+
+  const heading = document.createElement('h3');
+  heading.textContent = title + (uploaded ? ' — uploaded response' : '');
+
+  const link = document.createElement('a');
+  link.href = url;
+  link.target = '_blank';
+  link.rel = 'noopener noreferrer';
+  link.textContent = url;
+
+  const info = document.createElement('p');
+  const details = document.createElement('details');
+  const summary = document.createElement('summary');
+  summary.textContent = 'Raw response preview';
+  const pre = document.createElement('pre');
+
+  details.append(summary, pre);
+  box.append(heading, link, info, details);
+  $('diagnostics').appendChild(box);
+
+  return { info, pre, details };
+}
+
+async function loadRows(title, url, fileInput, alternatives) {
+  const file = $(fileInput).files[0];
+  const diagnostic = makeDiagnostic(title, url, Boolean(file));
+  let text;
+
+  try {
+    if (file) {
+      text = await file.text();
+      diagnostic.info.textContent = 'File: ' + file.name;
+    } else {
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), 120000);
+
+      try {
+        const response = await fetch(url, {
+          signal: controller.signal
+        });
+
+        text = await response.text();
+        diagnostic.pre.textContent = text.slice(0, 16000);
+        diagnostic.info.textContent =
+          'HTTP ' + response.status + '; ' +
+          (response.headers.get('content-type') || 'unknown content type');
+
+        if (!response.ok) throw Error('HTTP ' + response.status);
+      } finally {
+        clearTimeout(timer);
+      }
+    }
+
+    diagnostic.pre.textContent = text.slice(0, 16000);
+    const rows = parseRows(text, alternatives);
+
+    diagnostic.info.textContent +=
+      '; parsed rows: ' + rows.length.toLocaleString() +
+      '; columns: ' + Object.keys(rows[0] || {}).join(', ');
+
+    return rows;
+  } catch (error) {
+    diagnostic.details.open = true;
+    diagnostic.info.textContent += '; FAILED: ' + error.message;
+
+    throw Error(
+      title + ': ' + error.message +
+      ' Inspect its URL and response under Query diagnostics.'
+    );
+  }
+}
+
+function initialUrl() {
+  const url = new URL($('url').value.trim());
+  // Correct the common misspelling and force the two options required
+  // for a plot-level CSV response, whether or not the user supplied them.
+  url.searchParams.delete('ouputFormat');
+  url.searchParams.set('outputFormat', 'csv');
+  url.searchParams.set('plotData', 'T');
+  return url.toString();
+}
+
+function referenceUrl(table, columns, where) {
+  const url = new URL($('refBase').value.trim());
+  url.searchParams.set('tableName', table);
+  url.searchParams.set('colList', columns);
+  url.searchParams.set('whereStr', where);
+  url.searchParams.set('outputFormat', 'csv');
+  return url.toString();
+}
+
+function validateReport(rawRows) {
+  if (!rawRows.length) throw Error('Initial report has no data rows.');
+
+  return rawRows.map((raw, index) => {
+    const row = { ...raw };
+    row.STRATACN = stratumId(row);
+    row.PLOTCN = plotId(row);
+
+    for (const field of ['GRP1', 'GRP2', 'PLOTVALUE', 'EXPNS']) {
+      if (!Object.hasOwn(row, field)) {
+        throw Error(
+          'Report row ' + (index + 1) + ' is missing ' + field + '.'
+        );
+      }
+    }
+
+    if (!row.STRATACN || !row.PLOTCN) {
+      throw Error(
+        'Report row ' + (index + 1) + ' has a blank plot or stratum CN.'
+      );
+    }
+
+    row.GRP1 = String(row.GRP1 ?? '');
+    row.GRP2 = String(row.GRP2 ?? '');
+    row.PLOTVALUE = numeric(row.PLOTVALUE, 'PLOT_VALUE', index + 1);
+    row.EXPNS = numeric(row.EXPNS, 'EXPNS', index + 1);
+    row.SYNTHETIC = 0;
+
+    if (!Number.isFinite(row.PLOTVALUE * row.EXPNS)) {
+      throw Error(
+        'Non-finite weighted contribution in report row ' + (index + 1) + '.'
+      );
+    }
+
+    return row;
+  });
+}
+
+async function resolveEvalid(report) {
+  const firstStratum = report[0].STRATACN;
+
+  setStatus(
+    'Step 2/5: resolving EVALID for stratum ' + firstStratum + '...'
+  );
+
+  const url = referenceUrl(
+    'pop_stratum', 'cn,evalid', 'cn = ' + firstStratum
+  );
+
+  let records = await loadRows(
+    'POP_STRATUM EVALID lookup',
+    url,
+    'evalidFile',
+    [['EVALID']]
+  );
+
+  if (records.some(row => Object.hasOwn(row, 'CN'))) {
+    records = records.filter(row => cleanId(row.CN) === firstStratum);
+  }
+
+  const ids = unique(
+    records.map(row => cleanId(row.EVALID)).filter(Boolean)
+  );
+
+  if (ids.length !== 1) {
+    throw Error(
+      'Expected one EVALID for stratum ' + firstStratum +
+      '; found ' + ids.length +
+      ' distinct values in ' + records.length +
+      ' matching parsed records. Inspect the lookup response.'
+    );
+  }
+
+  const evalid = ids[0];
+  const reportIds = unique(
+    report.map(row => cleanId(row.EVALID)).filter(Boolean)
+  );
+
+  if (reportIds.some(id => id !== evalid)) {
+    throw Error('Report EVALID values disagree with lookup EVALID ' + evalid);
+  }
+
+  return evalid;
+}
+
+async function loadAssignments(evalid) {
+  setStatus(
+    'Step 3/5: loading plot assignments for EVALID ' + evalid + '...'
+  );
+
+  const url = referenceUrl(
+    'pop_plot_stratum_assgn',
+    'plt_cn,stratum_cn,evalid',
+    'evalid = ' + evalid
+  );
+
+  const records = await loadRows(
+    'POP_PLOT_STRATUM_ASSGN lookup',
+    url,
+    'assignmentFile',
+    [
+      ['PLTCN', 'STRATUMCN'],
+      ['PLOTCN', 'STRATUMCN'],
+      ['PLTCN', 'STRATACN'],
+      ['PLOTCN', 'STRATACN']
+    ]
+  );
+
+  const assignments = new Map();
+
+  for (const row of records) {
+    const p = plotId(row);
+    const s = stratumId(row);
+    const suppliedEvalid = cleanId(row.EVALID);
+
+    if (suppliedEvalid && suppliedEvalid !== evalid) {
+      throw Error('Assignment response contains a different EVALID.');
+    }
+    if (!p || !s) {
+      throw Error('Assignment row has a blank plot or stratum CN.');
+    }
+    if (assignments.has(p) && assignments.get(p) !== s) {
+      throw Error('Plot ' + p + ' has conflicting stratum assignments.');
+    }
+
+    // Exact duplicate assignment records do not duplicate plot units.
+    assignments.set(p, s);
+  }
+
+  if (!assignments.size) {
+    throw Error('No plot assignments found for EVALID ' + evalid + '.');
+  }
+
+  return assignments;
+}
+
+function groupKey(g1, g2) {
+  return JSON.stringify([g1, g2]);
+}
+
+/*
+  Build the sampling frame directly from assignments.
+
+  All assigned plots exist even when their contribution map is empty.
+  Original condition rows are preserved for the joined CSV.
+  Only entirely absent plots receive one placeholder row.
+*/
+function prepareFrame(report, assignments, evalid) {
+  const strata = new Map();
+  const plotsById = new Map();
+
+  for (const [p, s] of assignments) {
+    if (!strata.has(s)) strata.set(s, new Map());
+
+    const plot = {
+      plotCn: p,
+      stratumCn: s,
+      contributions: new Map(),
+      totalContribution: 0,
+      originalRows: 0
+    };
+
+    strata.get(s).set(p, plot);
+    plotsById.set(p, plot);
+  }
+
+  // Only group pairs actually present in the original report are needed.
+  const groupLabels = new Map();
+  const originalEstimates = new Map();
+  const joined = [];
+  const unmatched = new Set();
+
+  for (const row of report) {
+    const plot = plotsById.get(row.PLOTCN);
+
+    if (!plot) {
+      unmatched.add(row.PLOTCN);
+      continue;
+    }
+    if (plot.stratumCn !== row.STRATACN) {
+      throw Error(
+        'Stratum mismatch for plot ' + row.PLOTCN +
+        ': report=' + row.STRATACN +
+        ', assignment=' + plot.stratumCn + '.'
+      );
+    }
+
+    const key = groupKey(row.GRP1, row.GRP2);
+    const value = row.PLOTVALUE * row.EXPNS;
+
+    groupLabels.set(key, [row.GRP1, row.GRP2]);
+    originalEstimates.set(
+      key, (originalEstimates.get(key) || 0) + value
+    );
+
+    plot.originalRows++;
+    plot.totalContribution += value;
+
+    if (value !== 0) {
+      plot.contributions.set(
+        key, (plot.contributions.get(key) || 0) + value
+      );
+    }
+
+    joined.push({
+      ...row,
+      STRATACN: plot.stratumCn,
+      EVALID: evalid,
+      SYNTHETIC: 0
+    });
+  }
+
+  if (unmatched.size) {
+    throw Error(
+      unmatched.size + ' original plot(s) are absent from assignments. ' +
+      'Examples: ' + [...unmatched].slice(0, 8).join(', ') +
+      '. Check evaluation selection and response completeness. ' +
+      'No original rows were silently dropped.'
+    );
+  }
+
+  const columns = unique(report.flatMap(row => Object.keys(row)));
+  let missingPlots = 0;
+
+  for (const plot of plotsById.values()) {
+    if (!Number.isFinite(plot.totalContribution)) {
+      throw Error('Non-finite total contribution for plot ' + plot.plotCn);
+    }
+    for (const value of plot.contributions.values()) {
+      if (!Number.isFinite(value)) {
+        throw Error('Non-finite group contribution for plot ' + plot.plotCn);
+      }
+    }
+
+    if (plot.originalRows !== 0) continue;
+    missingPlots++;
+
+    const placeholder = Object.fromEntries(
+      columns.map(key => [key, ''])
+    );
+
+    Object.assign(placeholder, {
+      STRATACN: plot.stratumCn,
+      PLOTCN: plot.plotCn,
+      GRP1: '',
+      GRP2: '',
+      PLOTVALUE: 0,
+      EXPNS: 0,
+      EVALID: evalid,
+      SYNTHETIC: 1
+    });
+
+    if (columns.includes('STRATUMCN')) {
+      placeholder.STRATUMCN = plot.stratumCn;
+    }
+    if (columns.includes('PLTCN')) {
+      placeholder.PLTCN = plot.plotCn;
+    }
+
+    // Export placeholder only; it never defines a new group.
+    joined.push(placeholder);
+  }
+
+  const orderedStrata = [...strata.entries()]
+    .sort(([a], [b]) => a.localeCompare(b))
+    .map(([s, plots]) => ({
+      stratumCn: s,
+      plots: [...plots.values()].sort(
+        (a, b) => a.plotCn.localeCompare(b.plotCn)
+      )
+    }));
+
+  countRows = orderedStrata.map(stratum => ({
+    STRATACN: stratum.stratumCn,
+    UNIQUE_PLOTS: stratum.plots.length,
+    PLOTS_WITH_REPORT_ROWS:
+      stratum.plots.filter(plot => plot.originalRows > 0).length,
+    PLOTS_WITHOUT_REPORT_ROWS:
+      stratum.plots.filter(plot => plot.originalRows === 0).length
+  }));
+
+  return {
+    strata: orderedStrata,
+    groupLabels,
+    originalEstimates,
+    joined,
+    metrics: {
+      evalid,
+      originalRows: report.length,
+      assignedPlots: assignments.size,
+      missingPlots,
+      placeholderRows: missingPlots,
+      observedGroupPairs: groupLabels.size
+    }
+  };
+}
+
+function rng32(seed) {
+  return function() {
+    seed |= 0;
+    seed = (seed + 0x6D2B79F5) | 0;
+    let t = Math.imul(seed ^ (seed >>> 15), 1 | seed);
+    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  };
+}
+
+function quantile(sorted, probability) {
+  const position = (sorted.length - 1) * probability;
+  const lower = Math.floor(position);
+  const upper = Math.ceil(position);
+  return sorted[lower] +
+    (sorted[upper] - sorted[lower]) * (position - lower);
+}
+
+function standardDeviation(values, mean) {
+  let sum = 0;
+  for (const value of values) sum += (value - mean) ** 2;
+  return Math.sqrt(sum / (values.length - 1));
+}
+
+function setting(id, min, max, integer = false) {
+  if ($(id).value.trim() === '') throw Error('Blank setting: ' + id);
+
+  const value = Number($(id).value);
+
+  if (!Number.isFinite(value) || value < min || value > max ||
+      (integer && !Number.isInteger(value))) {
+    throw Error('Invalid setting: ' + id);
+  }
+
+  return value;
+}
+
+async function bootstrap(frame, B, level, seed) {
+  const keys = [...frame.groupLabels.keys()].sort();
+  const keyIndex = new Map(keys.map((key, i) => [key, i]));
+
+  if (!keys.length) throw Error('No original group pairs found.');
+  if (keys.length * B > 20000000) {
+    throw Error(
+      'Too many group × replicate values. Reduce iterations or group count.'
+    );
+  }
+
+  // Sparse per-plot vectors; missing group entries are implicitly zero.
+  const samplingStrata = frame.strata.map(stratum => ({
+    stratumCn: stratum.stratumCn,
+    plots: stratum.plots.map(plot => ({
+      plotCn: plot.plotCn,
+      totalContribution: plot.totalContribution,
+      entries: [...plot.contributions.entries()].map(
+        ([key, value]) => [keyIndex.get(key), value]
+      )
+    }))
+  }));
+
+  const values = keys.map(() => new Float64Array(B));
+  const random = rng32(seed >>> 0);
+  auditRows = [];
+
+  for (let b = 0; b < B; b++) {
+    const totals = new Float64Array(keys.length);
+
+    for (const stratum of samplingStrata) {
+      const n = stratum.plots.length;
+
+      // Exactly n draws with replacement within each stratum.
+      for (let draw = 0; draw < n; draw++) {
+        const selected = stratum.plots[Math.floor(random() * n)];
+
+        // The same selected plot contributes to all its groups together.
+        for (const [index, value] of selected.entries) {
+          totals[index] += value;
+        }
+
+        // Record the actual first two iterations, not a separate rerun.
+        // Do not deduplicate repeated plot selections.
+        if (b < 2) {
+          auditRows.push({
+            iteration_id: b + 1,
+            plot_cn: selected.plotCn,
+            'plot_value*expns': selected.totalContribution,
+            stratum_cn: stratum.stratumCn
+          });
+        }
+      }
+    }
+
+    for (let i = 0; i < keys.length; i++) {
+      if (!Number.isFinite(totals[i])) {
+        throw Error('Non-finite bootstrap estimate in iteration ' + (b + 1));
+      }
+      values[i][b] = totals[i];
+    }
+
+    if (b % 25 === 0) {
+      setStatus('Step 5/5: bootstrap ' + (b + 1) + '/' + B + '...');
+      await new Promise(resolve => setTimeout(resolve, 0));
+    }
+  }
+
+  const alpha = (1 - level) / 2;
+
+  resultRows = keys.map((key, index) => {
+    const [g1, g2] = frame.groupLabels.get(key);
+    const samples = values[index];
+    let sum = 0;
+    for (const value of samples) sum += value;
+
+    const mean = sum / B;
+    const sd = standardDeviation(samples, mean);
+    const sorted = Array.from(samples).sort((a, b) => a - b);
+    const original = frame.originalEstimates.get(key) || 0;
+
+    return {
+      GRP1: g1,
+      GRP2: g2,
+      ORIGINAL_ESTIMATE: original,
+      BOOTSTRAP_MEAN: mean,
+      BOOTSTRAP_SD: sd,
+      BOOTSTRAP_SD_PERCENT_ORIGINAL:
+        original !== 0 ? sd * 100 / Math.abs(original) : 'NA',
+      CI_LEVEL_PERCENT: level * 100,
+      PERCENTILE_LOWER: quantile(sorted, alpha),
+      PERCENTILE_UPPER: quantile(sorted, 1 - alpha)
+    };
+  });
+}
+
+function render(frame, B, level, digits) {
+  const metrics = frame.metrics;
+  const singletonStrata = frame.strata.filter(
+    stratum => stratum.plots.length === 1
+  ).length;
+
+  $('summary').textContent =
+    'EVALID ' + metrics.evalid +
+    '; ' + metrics.originalRows.toLocaleString() + ' original rows' +
+    '; ' + metrics.assignedPlots.toLocaleString() + ' assigned plots' +
+    '; ' + metrics.placeholderRows.toLocaleString() +
+      ' zero placeholders for plots entirely absent from the report' +
+    '; ' + metrics.observedGroupPairs.toLocaleString() +
+      ' observed group pairs' +
+    '; ' + frame.strata.length + ' strata' +
+    '; ' + B.toLocaleString() + ' replicates' +
+    '; ' + (level * 100).toFixed(1) + '% percentile interval' +
+    '; ' + auditRows.length.toLocaleString() +
+      ' draw records in the first-two-iterations file.' +
+    (singletonStrata
+      ? ' Warning: ' + singletonStrata +
+        ' singleton strata have no within-stratum resampling variability.'
+      : '');
+
+  const columns = [
+    'GRP1', 'GRP2', 'ORIGINAL_ESTIMATE',
+    'BOOTSTRAP_MEAN', 'BOOTSTRAP_SD',
+    'BOOTSTRAP_SD_PERCENT_ORIGINAL',
+    'PERCENTILE_LOWER', 'PERCENTILE_UPPER'
+  ];
+
+  const table = document.createElement('table');
+  const head = document.createElement('tr');
+
+  for (const key of columns) {
+    const th = document.createElement('th');
+    th.textContent = key.replaceAll('_', ' ');
+    head.appendChild(th);
+  }
+  table.appendChild(head);
+
+  for (const row of resultRows) {
+    const tr = document.createElement('tr');
+
+    for (const key of columns) {
+      const td = document.createElement('td');
+      const value = row[key];
+
+      td.textContent = typeof value === 'number'
+        ? value.toLocaleString(undefined, {
+            minimumFractionDigits: digits,
+            maximumFractionDigits: digits
+          })
+        : String(value);
+
+      tr.appendChild(td);
+    }
+    table.appendChild(tr);
+  }
+
+  $('table').replaceChildren(table);
+}
+
+function csvCell(value) {
+  const text = String(value ?? '');
+  return /[",\r\n]/.test(text)
+    ? '"' + text.replaceAll('"', '""') + '"'
+    : text;
+}
+
+function downloadCsv(rows, filename, fixedColumns) {
+  if (!rows.length) return;
+
+  const columns = fixedColumns ||
+    unique(rows.flatMap(row => Object.keys(row)));
+
+  const text = [
+    columns.map(csvCell).join(','),
+    ...rows.map(row =>
+      columns.map(key => csvCell(row[key])).join(',')
+    )
+  ].join('\r\n');
+
+  const url = URL.createObjectURL(new Blob([text], {
+    type: 'text/csv;charset=utf-8'
+  }));
+
+  const link = document.createElement('a');
+  link.href = url;
+  link.download = filename;
+  document.body.appendChild(link);
+  link.click();
+  link.remove();
+
+  setTimeout(() => URL.revokeObjectURL(url), 1000);
+}
+
+async function run() {
+  $('run').disabled = true;
+  for (const id of DOWNLOAD_BUTTONS) $(id).disabled = true;
+
+  resultRows = [];
+  countRows = [];
+  joinedRows = [];
+  auditRows = [];
+
+  $('diagnostics').replaceChildren();
+  $('summary').textContent = '';
+  $('table').replaceChildren();
+
+  try {
+    const B = setting('reps', 2, 100000, true);
+    const level = setting('level', 1, 99.9) / 100;
+    const seed = setting('seed', -2147483648, 4294967295, true);
+    const digits = setting('digits', 0, 8, true);
+
+    setStatus('Step 1/5: loading initial report...');
+
+    const rawRows = await loadRows(
+      'Initial report',
+      initialUrl(),
+      'initialFile',
+      [
+        ['STRATACN', 'PLOTCN', 'GRP1', 'GRP2', 'PLOTVALUE', 'EXPNS'],
+        ['STRATUMCN', 'PLOTCN', 'GRP1', 'GRP2', 'PLOTVALUE', 'EXPNS'],
+        ['STRATACN', 'PLTCN', 'GRP1', 'GRP2', 'PLOTVALUE', 'EXPNS'],
+        ['STRATUMCN', 'PLTCN', 'GRP1', 'GRP2', 'PLOTVALUE', 'EXPNS']
+      ]
+    );
+
+    const report = validateReport(rawRows);
+    const evalid = await resolveEvalid(report);
+    const assignments = await loadAssignments(evalid);
+
+    setStatus('Step 4/5: preparing assignment-based plot sampling frame...');
+    await new Promise(resolve => setTimeout(resolve, 0));
+
+    const frame = prepareFrame(report, assignments, evalid);
+    joinedRows = frame.joined;
+
+    await bootstrap(frame, B, level, seed);
+    render(frame, B, level, digits);
+
+    for (const id of DOWNLOAD_BUTTONS) $(id).disabled = false;
+
+    setStatus(
+      'Bootstrap complete. The first-two-iterations CSV contains actual ' +
+      'draws from iterations 1 and 2. Check stratum counts to confirm ' +
+      'the intended sampling universe.'
+    );
+  } catch (error) {
+    setStatus('Error: ' + error.message);
+  } finally {
+    $('run').disabled = false;
+  }
+}
+
+$('run').onclick = run;
+
+$('resultsDownload').onclick = () =>
+  downloadCsv(resultRows, 'fiadb_bootstrap_results.csv');
+
+$('countsDownload').onclick = () =>
+  downloadCsv(countRows, 'fiadb_stratum_plot_counts.csv');
+
+$('joinedDownload').onclick = () =>
+  downloadCsv(joinedRows, 'fiadb_joined_rows_clean.csv');
+
+$('auditDownload').onclick = () =>
+  downloadCsv(
+    auditRows,
+    'fiadb_bootstrap_first_2_iterations.csv',
+    AUDIT_COLUMNS
+  );
+</script>
+</body>
+</html>
